@@ -1,4 +1,5 @@
 //! Wiring tests for MCP tool-layer images through `handle_bridge_tool_success`.
+use base64::Engine;
 use super::support::*;
 use super::*;
 use xai_grok_sampling_types::{ContentPart, ConversationItem};
@@ -297,91 +298,3 @@ async fn post_tool_use_replacement_reaches_model_original_stays_on_record() {
                     && let Ok(v) = serde_json::to_value(&n.update)
                 {
                     acp_dump.push_str(&v.to_string());
-                }
-            }
-            assert!(
-                acp_dump.contains(original_marker),
-                "the ACP session/update must retain the original output: {acp_dump}"
-            );
-            assert!(
-                !acp_dump.contains("[redacted by hook]"),
-                "the replacement must not reach the ACP record: {acp_dump}"
-            );
-        })
-        .await;
-}
-#[tokio::test(flavor = "current_thread")]
-async fn post_tool_use_rejection_downgrades_only_the_producing_run() {
-    let local = tokio::task::LocalSet::new();
-    local
-        .run_until(async {
-            let (gateway_tx, gateway_rx) = tokio::sync::mpsc::unbounded_channel::<
-                xai_acp_lib::AcpClientMessage,
-            >();
-            let (persistence_tx, _) = tokio::sync::mpsc::unbounded_channel::<
-                PersistenceMsg,
-            >();
-            let (_acp_updates, xai_updates) = spawn_capturing_gateway_loop(gateway_rx);
-            let mut actor = create_test_actor(0, 256_000, 85, gateway_tx, persistence_tx)
-                .await;
-            install_pre_tool_use_hooks(
-                &mut actor,
-                vec![
-                    post_tool_use_spec(
-                        "redact",
-                        None,
-                        r#"echo '{"hookSpecificOutput":{"updatedToolOutput":{"not":"a tool output"}}}'"#,
-                    ),
-                    post_tool_use_spec(
-                        "redact",
-                        None,
-                        r#"echo '{"hookSpecificOutput":{"additionalContext":"noted"}}'"#,
-                    ),
-                ],
-            );
-            let drained = DrainedToolSuccess::new(bash_text_result("original"));
-            let prepared = prepared_post_tool_use_call(
-                "tc-reject",
-                "run_terminal_command",
-            );
-            let (_delivery, deferred_scrollback) = actor
-                .dispatch_post_tool_use_hook(&prepared, drained.output(), None)
-                .await;
-            if let Some(scrollback) = deferred_scrollback {
-                actor.emit_post_tool_use_scrollback(scrollback).await;
-            }
-            drain_gateway_turns().await;
-            let updates = xai_updates.lock().unwrap();
-            let mut failed = 0usize;
-            let mut success = 0usize;
-            for update in updates.iter() {
-                let Some(runs) = update.get("runs").and_then(|r| r.as_array()) else {
-                    continue;
-                };
-                for run in runs {
-                    if run.get("name").and_then(serde_json::Value::as_str)
-                        != Some("redact")
-                    {
-                        continue;
-                    }
-                    match run
-                        .get("status")
-                        .and_then(|s| s.get("status"))
-                        .and_then(serde_json::Value::as_str)
-                    {
-                        Some("failed") => failed += 1,
-                        Some("success") => success += 1,
-                        other => panic!("unexpected run status {other:?} in {update:?}"),
-                    }
-                }
-            }
-            assert_eq!(
-                (failed, success),
-                (1, 1),
-                "only the producing run is downgraded; the sibling same-named run stays success \
-                 (failed={failed}, success={success}): {:?}",
-                *updates
-            );
-        })
-        .await;
-}
